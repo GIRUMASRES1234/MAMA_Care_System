@@ -376,10 +376,23 @@ const updateAppointment = async (req, res) => {
 
     } else if (appointment_date !== undefined) {
       // Calculate reminder time: 24 hours before appointment
-      const reminderTime = new Date(
-        appointmentDate.getTime() -
-          24 * 60 * 60 * 1000
-      );
+      const now = new Date();
+
+const hoursUntilAppointment =
+  (appointmentDate.getTime() - now.getTime()) /
+  (1000 * 60 * 60);
+
+let reminderTime = null;
+
+if (hoursUntilAppointment >= 24) {
+  reminderTime = new Date(
+    appointmentDate.getTime() - 24 * 60 * 60 * 1000
+  );
+} else if (hoursUntilAppointment >= 1) {
+  reminderTime = new Date(
+    appointmentDate.getTime() - 60 * 60 * 1000
+  );
+}
 
       // Update reminder time and make it pending again
       await client.query(
