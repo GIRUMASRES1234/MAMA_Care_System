@@ -99,27 +99,35 @@ const hoursUntilAppointment =
 let reminderTime = null;
 
 if (hoursUntilAppointment >= 24) {
+  // Reminder 24 hours before
   reminderTime = new Date(
     appointmentDate.getTime() - 24 * 60 * 60 * 1000
   );
 } else if (hoursUntilAppointment >= 1) {
+  // Reminder 1 hour before
   reminderTime = new Date(
-    appointmentDate.getTime() - 60 * 60 * 1000
+    appointmentDate.getTime() - 1 * 60 * 60 * 1000
   );
+} else {
+  reminderTime = null;
 }
+ 
 
-  // Insert reminder
+  // A reminder is only scheduled when the appointment is at least an hour away.
+  // For nearer appointments, reminderTime remains null and no reminder is needed.
+ if (reminderTime !== null) {
   await client.query(
     `INSERT INTO reminders
-       (patient_id, appointment_id, reminder_time, message)
+     (patient_id, appointment_id, reminder_time, message)
      VALUES ($1, $2, $3, $4)`,
     [
       patientId,
       appointment.appointment_id,
-      reminderTime.toISOString(),
-      "Your antenatal care appointment is tomorrow.",
+      reminderTime,
+      "Your antenatal care appointment is approaching.",
     ]
   );
+}
 
   // Save both operations
   await client.query("COMMIT");
@@ -366,13 +374,19 @@ const updateAppointment = async (req, res) => {
       updatedAppointment.status === "cancelled"
     ) {
       // Cancel pending reminders
-      await client.query(
-        `UPDATE reminders
-         SET status = 'cancelled'
-         WHERE appointment_id = $1
-           AND status = 'pending'`,
-        [appointmentId]
-      );
+      if (reminderTime !== null) {
+  await client.query(
+    `INSERT INTO reminders
+     (patient_id, appointment_id, reminder_time, message)
+     VALUES ($1, $2, $3, $4)`,
+    [
+      patientId,
+      appointment.appointment_id,
+      reminderTime,
+      "Your antenatal care appointment is approaching.",
+    ]
+  );
+}
 
     } else if (appointment_date !== undefined) {
       // Calculate reminder time: 24 hours before appointment
