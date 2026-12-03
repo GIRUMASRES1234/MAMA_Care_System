@@ -1,5 +1,24 @@
-
 const { pool } = require("../config/db");
+
+const REMINDER_MESSAGE = "Your antenatal care appointment is approaching.";
+
+// Appointments at least 24 hours away get a reminder 24 hours beforehand.
+// Appointments 12–24 hours away get a reminder 1 hour beforehand.
+// Appointments less than 12 hours away get no reminder.
+const getReminderTime = (appointmentDate, now = new Date()) => {
+  const hoursUntilAppointment =
+    (appointmentDate.getTime() - now.getTime()) / (1000 * 60 * 60);
+
+  if (hoursUntilAppointment >= 24) {
+    return new Date(appointmentDate.getTime() - 24 * 60 * 60 * 1000);
+  }
+
+  if (hoursUntilAppointment >= 12) {
+    return new Date(appointmentDate.getTime() - 60 * 60 * 1000);
+  }
+
+  return null;
+};
 
 const createAppointment = async (req, res) => {
   try {
@@ -61,90 +80,58 @@ const createAppointment = async (req, res) => {
       });
     }
 
-    // 5. Save the appointment
-   
-// 5. Save appointment and create reminder
-const client = await pool.connect();
+    // 5. Save appointment and create reminder in one transaction
+    const client = await pool.connect();
+    let appointment;
 
-let appointment;
+    try {
+      await client.query("BEGIN");
 
-try {
-  // Start transaction
-  await client.query("BEGIN");
+      const appointmentResult = await client.query(
+        `INSERT INTO appointments
+           (patient_id, provider_id, appointment_date, reason)
+         VALUES ($1, $2, $3, $4)
+         RETURNING appointment_id, patient_id, provider_id,
+                   appointment_date, reason, status, created_at`,
+        [
+          patientId,
+          req.user.userId,
+          appointmentDate.toISOString(),
+          reason || null,
+        ]
+      );
 
-  // Insert appointment
-  const appointmentResult = await client.query(
-    `INSERT INTO appointments
-       (patient_id, provider_id, appointment_date, reason)
-     VALUES ($1, $2, $3, $4)
-     RETURNING appointment_id, patient_id, provider_id,
-               appointment_date, reason, status, created_at`,
-    [
-      patientId,
-      req.user.userId,
-      appointmentDate.toISOString(),
-      reason || null,
-    ]
-  );
+      appointment = appointmentResult.rows[0];
 
-  appointment = appointmentResult.rows[0];
+      const reminderTime = getReminderTime(appointmentDate);
 
-  // Calculate reminder time (24 hours before appointment)
- const now = new Date();
+      if (reminderTime !== null) {
+        await client.query(
+          `INSERT INTO reminders
+             (patient_id, appointment_id, reminder_time, message, status)
+           VALUES ($1, $2, $3, $4, 'pending')`,
+          [
+            patientId,
+            appointment.appointment_id,
+            reminderTime.toISOString(),
+            REMINDER_MESSAGE,
+          ]
+        );
+      }
 
-const hoursUntilAppointment =
-  (appointmentDate.getTime() - now.getTime()) /
-  (1000 * 60 * 60);
-
-let reminderTime = null;
-
-if (hoursUntilAppointment >= 24) {
-  // Reminder 24 hours before
-  reminderTime = new Date(
-    appointmentDate.getTime() - 24 * 60 * 60 * 1000
-  );
-} else if (hoursUntilAppointment >= 1) {
-  // Reminder 1 hour before
-  reminderTime = new Date(
-    appointmentDate.getTime() - 1 * 60 * 60 * 1000
-  );
-} else {
-  reminderTime = null;
-}
- 
-
-  // A reminder is only scheduled when the appointment is at least an hour away.
-  // For nearer appointments, reminderTime remains null and no reminder is needed.
- if (reminderTime !== null) {
-  await client.query(
-    `INSERT INTO reminders
-     (patient_id, appointment_id, reminder_time, message)
-     VALUES ($1, $2, $3, $4)`,
-    [
-      patientId,
-      appointment.appointment_id,
-      reminderTime,
-      "Your antenatal care appointment is approaching.",
-    ]
-  );
-}
-
-  // Save both operations
-  await client.query("COMMIT");
-
-} catch (error) {
-  await client.query("ROLLBACK");
-  throw error;
-
-} finally {
-  client.release();
-}
-
+      await client.query("COMMIT");
+    } catch (error) {
+      // Don't let a failed ROLLBACK hide the original error
+      await client.query("ROLLBACK").catch(() => {});
+      throw error; // handled by the outer catch below
+    } finally {
+      client.release();
+    }
 
     return res.status(201).json({
       success: true,
       message: "Appointment scheduled successfully",
-      appointment: appointment,
+      appointment,
     });
   } catch (error) {
     console.error("Create appointment error:", error);
@@ -154,8 +141,6 @@ if (hoursUntilAppointment >= 24) {
       message: "Failed to schedule appointment",
     });
   }
-
-  
 };
 
 const getPatientAppointments = async (req, res) => {
@@ -217,10 +202,8 @@ const getPatientAppointments = async (req, res) => {
   }
 };
 
-
 const updateAppointment = async (req, res) => {
   const client = await pool.connect();
-
   let transactionStarted = false;
 
   try {
@@ -228,10 +211,7 @@ const updateAppointment = async (req, res) => {
     const { appointment_date, status } = req.body;
 
     // 1. Validate that at least one field is provided
-    if (
-      appointment_date === undefined &&
-      status === undefined
-    ) {
+    if (appointment_date === undefined && status === undefined) {
       return res.status(400).json({
         success: false,
         message: "Provide appointment date or status to update",
@@ -267,16 +247,9 @@ const updateAppointment = async (req, res) => {
     }
 
     // 3. Validate status
-    const allowedStatuses = [
-      "scheduled",
-      "completed",
-      "cancelled",
-    ];
+    const allowedStatuses = ["scheduled", "completed", "cancelled"];
 
-    if (
-      status !== undefined &&
-      !allowedStatuses.includes(status)
-    ) {
+    if (status !== undefined && !allowedStatuses.includes(status)) {
       return res.status(400).json({
         success: false,
         message: "Invalid appointment status",
@@ -373,52 +346,46 @@ const updateAppointment = async (req, res) => {
       updatedAppointment.status === "completed" ||
       updatedAppointment.status === "cancelled"
     ) {
-      // Cancel pending reminders
-      if (reminderTime !== null) {
-  await client.query(
-    `INSERT INTO reminders
-     (patient_id, appointment_id, reminder_time, message)
-     VALUES ($1, $2, $3, $4)`,
-    [
-      patientId,
-      appointment.appointment_id,
-      reminderTime,
-      "Your antenatal care appointment is approaching.",
-    ]
-  );
-}
-
-    } else if (appointment_date !== undefined) {
-      // Calculate reminder time: 24 hours before appointment
-      const now = new Date();
-
-const hoursUntilAppointment =
-  (appointmentDate.getTime() - now.getTime()) /
-  (1000 * 60 * 60);
-
-let reminderTime = null;
-
-if (hoursUntilAppointment >= 24) {
-  reminderTime = new Date(
-    appointmentDate.getTime() - 24 * 60 * 60 * 1000
-  );
-} else if (hoursUntilAppointment >= 1) {
-  reminderTime = new Date(
-    appointmentDate.getTime() - 60 * 60 * 1000
-  );
-}
-
-      // Update reminder time and make it pending again
       await client.query(
         `UPDATE reminders
-         SET reminder_time = $1,
-             status = 'pending'
-         WHERE appointment_id = $2`,
-        [
-          reminderTime.toISOString(),
-          appointmentId,
-        ]
+         SET status = 'cancelled'
+         WHERE appointment_id = $1 AND status = 'pending'`,
+        [appointmentId]
       );
+    } else if (appointment_date !== undefined) {
+      const reminderTime = getReminderTime(appointmentDate);
+
+      if (reminderTime === null) {
+        await client.query(
+          `UPDATE reminders
+           SET status = 'cancelled'
+           WHERE appointment_id = $1 AND status = 'pending'`,
+          [appointmentId]
+        );
+      } else {
+        const existingReminder = await client.query(
+          `UPDATE reminders
+           SET reminder_time = $1,
+               status = 'pending'
+           WHERE appointment_id = $2
+           RETURNING reminder_id`,
+          [reminderTime.toISOString(), appointmentId]
+        );
+
+        if (existingReminder.rows.length === 0) {
+          await client.query(
+            `INSERT INTO reminders
+               (patient_id, appointment_id, reminder_time, message, status)
+             VALUES ($1, $2, $3, $4, 'pending')`,
+            [
+              patientId,
+              appointmentId,
+              reminderTime.toISOString(),
+              REMINDER_MESSAGE,
+            ]
+          );
+        }
+      }
     }
 
     // 10. Save appointment and reminder changes
@@ -430,10 +397,10 @@ if (hoursUntilAppointment >= 24) {
       message: "Appointment updated successfully",
       appointment: updatedAppointment,
     });
-
   } catch (error) {
     if (transactionStarted) {
-      await client.query("ROLLBACK");
+      // Don't let a failed ROLLBACK hide the original error
+      await client.query("ROLLBACK").catch(() => {});
     }
 
     console.error("Update appointment error:", error);
@@ -442,12 +409,10 @@ if (hoursUntilAppointment >= 24) {
       success: false,
       message: "Failed to update appointment",
     });
-
   } finally {
     client.release();
   }
 };
-
 
 const getMyAppointments = async (req, res) => {
   try {
@@ -486,6 +451,6 @@ const getMyAppointments = async (req, res) => {
 module.exports = {
   createAppointment,
   getPatientAppointments,
-   updateAppointment,
-   getMyAppointments,
+  updateAppointment,
+  getMyAppointments,
 };
